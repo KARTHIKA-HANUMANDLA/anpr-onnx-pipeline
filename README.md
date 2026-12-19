@@ -1,5 +1,5 @@
 # Indian ANPR (CPU)
-
+**Live Demo:** https://anpr-onnx-pipeline.streamlit.app/
 Automatic number-plate recognition for Indian vehicles, running on CPU with ONNX Runtime. It reads video from a file, an IP-camera/RTSP stream or a webcam. It detects plates, tracks them across frames, reads and validates the text, and logs one row per vehicle to SQLite.
 
 ## Pipeline
