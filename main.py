@@ -161,6 +161,9 @@ class Pipeline:
             "detect_track_ms": 1000 * self.det_time / n,
             "ocr_ms_per_call": 1000 * eng.ocr_time / max(eng.ocr_calls, 1),
             "ocr_calls": eng.ocr_calls,
+            "ocr_fast_hits": eng.ocr.fast_hits,
+            "ocr_det_fallbacks": eng.ocr.det_fallbacks,
+            "gated": eng.gated,
             "unique_tracks": len(eng.seen),
             "locked_tracks": len(eng.locked),
             "unique_plates": self.unique_plates,
@@ -177,6 +180,8 @@ def print_summary(s: dict) -> None:
     print(f"  Average CPU FPS      : {s['avg_fps']:.2f}")
     print(f"  Detect + track       : {s['detect_track_ms']:.1f} ms/frame")
     print(f"  OCR                  : {s['ocr_ms_per_call']:.1f} ms/call, {s['ocr_calls']} calls")
+    print(f"  OCR path             : {s['ocr_fast_hits']} recognition-only, {s['ocr_det_fallbacks']} "
+          f"detection fallbacks, {s['gated']} skipped by size/blur gate")
     print(f"  Unique tracks        : {s['unique_tracks']} ({s['locked_tracks']} locked)")
     print(f"  Unique plates logged : {s['unique_plates']}")
 

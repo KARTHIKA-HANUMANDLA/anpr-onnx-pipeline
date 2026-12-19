@@ -12,18 +12,30 @@ import cv2
 import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 
+from src.detector import INTER_OP_THREADS, INTRA_OP_THREADS
+
 DATA_DIR = Path("data")
 DB_PATH = DATA_DIR / "anpr_logs.db"
 CROP_DIR = DATA_DIR / "crops"
 
+# OCR gating / voting thresholds
+FAST_PATH_MIN_CONF = 0.80   # recognition-only result below this falls back to detection + recognition
+LOCK_MIN_CONF = 0.80        # a read must reach this confidence to count toward a lock (or a log row)
+MIN_PLATE_WIDTH = 60        # px, full-resolution crop; narrower crops are not worth OCR
+MIN_LAPLACIAN_VAR = 60.0    # blur gate. Sample clip crops measure 800-1650; sigma-3 blur drops them to ~10
+
 # --------------------------------------------------------------------------- #
 # Indian plate validation
 # --------------------------------------------------------------------------- #
+# 28 states + 8 union territories = 36 jurisdictions, 37 codes: Telangana issues both TS (old) and TG (new, 2024).
 STATE_CODES = (
-    "AN AP AR AS BR CG CH DD DL DN GA GJ HP HR JH JK KA KL LA LD MH ML MN MP MZ NL OD OR PB PY "
-    "RJ SK TN TR TS UA UK UP WB"
+    "AN AP AR AS BR CG CH DD DL GA GJ HP HR JH JK KA KL LA LD MH ML MN MP MZ NL OD PB PY "
+    "RJ SK TG TN TR TS UK UP WB"
 ).split()
-_STATES = "|".join(sorted(STATE_CODES))
+# Superseded codes that are still on vehicles registered before the change: Dadra & Nagar Haveli (DN, now DD),
+# Odisha (OR, now OD) and Uttarakhand (UA, now UK).
+LEGACY_CODES = ["DN", "OR", "UA"]
+_STATES = "|".join(sorted(STATE_CODES + LEGACY_CODES))
 # Standard: state(2) + RTO(1-2 digits) + series(1-3 letters) + number(4), e.g. TS09AB1234
 STANDARD_RE = re.compile(rf"^(?:{_STATES})\d{{1,2}}[A-Z]{{1,3}}\d{{4}}$")
 # Bharat series: YY BH #### AA (no I / O in the suffix), e.g. 22BH1234AA
@@ -152,12 +164,17 @@ def deskew(gray: np.ndarray, max_angle: float = 12.0) -> np.ndarray:
     return cv2.warpAffine(gray, m, (W, H), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
 
-def preprocess_plate(crop: np.ndarray) -> np.ndarray:
-    """crop -> upscale -> perspective fix -> grayscale -> CLAHE -> denoise -> deskew -> pad (BGR out)."""
+def preprocess_plate(crop: np.ndarray, denoise: bool = True) -> np.ndarray:
+    """crop -> upscale -> perspective fix -> grayscale -> CLAHE -> [denoise] -> deskew -> pad (BGR out).
+
+    Non-local-means denoising is ~90% of the cost (about 50 ms vs 5 ms for everything else on a 4-thread
+    laptop CPU), so the fast OCR path skips it and only the fallback path pays for it.
+    """
     img = perspective_correct(_upscale(crop))
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     gray = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4)).apply(gray)
-    gray = cv2.fastNlMeansDenoising(gray, None, h=8, templateWindowSize=5, searchWindowSize=15)
+    if denoise:
+        gray = cv2.fastNlMeansDenoising(gray, None, h=8, templateWindowSize=5, searchWindowSize=15)
     gray = deskew(gray)
     gray = cv2.copyMakeBorder(gray, 12, 12, 16, 16, cv2.BORDER_REPLICATE)
     return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
@@ -167,14 +184,29 @@ def preprocess_plate(crop: np.ndarray) -> np.ndarray:
 # OCR
 # --------------------------------------------------------------------------- #
 class PlateOCR:
-    """RapidOCR (PP-OCR ONNX models) wrapper returning (validated_plate | None, confidence)."""
+    """RapidOCR (PP-OCR ONNX models) wrapper returning (validated_plate | None, confidence).
+
+    Fast path: recognition only (`use_det=False`), since the plate detector already cropped the plate.
+    Fallback: text detection + recognition, for skewed or two-line plates and low-confidence reads.
+    """
 
     def __init__(self):
         # det_limit_type="max": RapidOCR's default ("min", 736px) upsamples a tiny plate crop ~7x and costs
         # >1 s per call on CPU; capping the long side instead keeps text detection at ~40 ms.
-        self.engine = RapidOCR(det_limit_type="max", det_limit_side_len=480)
+        self.engine = RapidOCR(det_limit_type="max", det_limit_side_len=480,
+                               intra_op_num_threads=INTRA_OP_THREADS, inter_op_num_threads=INTER_OP_THREADS)
+        self.fast_hits = 0       # reads accepted from the recognition-only path
+        self.det_fallbacks = 0   # reads that needed detection + recognition
+
+    def _rec_only(self, img: np.ndarray) -> tuple[str, float]:
+        """Recognition-only pass over the whole image, treated as one text line."""
+        result, _ = self.engine(img, use_det=False, use_cls=False)
+        if not result:
+            return "", 0.0
+        return str(result[0][0]), float(result[0][1])
 
     def _read(self, img: np.ndarray) -> tuple[str, float]:
+        """Detection + recognition; rows are ordered top to bottom, then left to right."""
         result, _ = self.engine(img, use_cls=False)
         if not result:
             return "", 0.0
@@ -196,13 +228,24 @@ class PlateOCR:
         return text, conf
 
     def read_plate(self, crop: np.ndarray) -> tuple[str | None, float]:
-        """Try the preprocessed crop first; fall back to the raw upscaled crop."""
-        for img in (preprocess_plate(crop), _upscale(crop)):
-            raw, conf = self._read(img)
-            plate = normalize_plate(raw) if raw else None
-            if plate:
-                return plate, conf
-        return None, 0.0
+        """Recognition-only first; detection + recognition only if that is empty, invalid or below 0.80."""
+        raw, conf = self._rec_only(preprocess_plate(crop, denoise=False))
+        plate = normalize_plate(raw) if raw else None
+        if plate and conf >= FAST_PATH_MIN_CONF:
+            self.fast_hits += 1
+            return plate, conf
+
+        self.det_fallbacks += 1
+        raw2, conf2 = self._read(preprocess_plate(crop))  # full preprocessing, including denoise
+        plate2 = normalize_plate(raw2) if raw2 else None
+        if plate2 and (not plate or conf2 >= conf):
+            return plate2, conf2
+        if plate:
+            return plate, conf
+        # Last resort, still cheap: recognition-only on the raw upscaled crop (no CLAHE / denoise / deskew).
+        raw3, conf3 = self._rec_only(_upscale(crop))
+        plate3 = normalize_plate(raw3) if raw3 else None
+        return (plate3, conf3) if plate3 else (None, 0.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -224,9 +267,12 @@ class TemporalVoter:
     def count(self, track_id: int) -> int:
         return len(self.votes[track_id])
 
-    def best(self, track_id: int) -> tuple[str, float, int, int] | None:
-        """Return (plate, mean confidence of agreeing reads, total reads, reads equal to plate)."""
-        v = self.votes.get(track_id)
+    def best(self, track_id: int, min_conf: float = 0.0) -> tuple[str, float, int, int] | None:
+        """Vote over the reads with confidence >= min_conf.
+
+        Returns (plate, mean confidence of agreeing reads, reads considered, reads equal to plate).
+        """
+        v = [(t, c) for t, c in self.votes.get(track_id, ()) if c >= min_conf]
         if not v:
             return None
         weight: Counter = Counter()
@@ -320,31 +366,39 @@ def fetch_logs(db_path: Path = DB_PATH, run_id: str | None = None) -> list[dict]
 # --------------------------------------------------------------------------- #
 # Orchestrator
 # --------------------------------------------------------------------------- #
-def _sharpness(crop: np.ndarray) -> float:
-    g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-    return float(cv2.Laplacian(g, cv2.CV_64F).var()) * crop.shape[0] * crop.shape[1]
+def _laplacian_var(crop: np.ndarray) -> float:
+    """Focus measure: variance of the Laplacian of the grayscale crop (low = blurry)."""
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
 class ANPREngine:
-    """Per-frame glue: crop, preprocess, OCR, validate, vote and log (one row per track).
+    """Per-frame glue: gate, crop, preprocess, OCR, validate, vote and log (one row per track).
 
-    A track is locked as soon as `lock_votes` OCR reads agree on the same validated plate.
-    Locked tracks are never OCR'd (or cropped) again, which is where most of the CPU time goes.
+    * Crops narrower than `min_width` or blurrier than `min_sharpness` are not sent to OCR.
+    * Only reads with confidence >= `min_conf` count toward a lock or a log row, so a low-confidence
+      misread can never lock a track. Lower-confidence reads are discarded.
+    * A track locks once `lock_votes` such reads agree on the same valid plate; it is then never
+      cropped or OCR'd again.
     """
 
     def __init__(self, ocr: PlateOCR | None = None, ocr_every: int = 3, max_votes: int = 12,
-                 lock_votes: int = 3, min_votes: int = 2, logger: PlateLogger | None = None):
+                 lock_votes: int = 3, min_votes: int = 2, min_conf: float = LOCK_MIN_CONF,
+                 min_width: int = MIN_PLATE_WIDTH, min_sharpness: float = MIN_LAPLACIAN_VAR,
+                 logger: PlateLogger | None = None):
         self.ocr = ocr or PlateOCR()
         self.voter = TemporalVoter()
         self.logger = logger or PlateLogger()
         self.ocr_every, self.max_votes = ocr_every, max_votes
-        self.lock_votes, self.min_votes = lock_votes, min_votes
+        self.lock_votes, self.min_votes, self.min_conf = lock_votes, min_votes, min_conf
+        self.min_width, self.min_sharpness = min_width, min_sharpness
         self.best_crop: dict[int, tuple[float, np.ndarray]] = {}
         self.last_ocr: dict[int, int] = {}
         self.locked: dict[int, tuple[str, float]] = {}
         self.seen: set[int] = set()
         self.ocr_time = 0.0
         self.ocr_calls = 0
+        self.gated = 0  # OCR attempts skipped by the size / blur gate
 
     def process(self, frame: np.ndarray, detections, frame_idx: int, scale: float = 1.0
                 ) -> dict[int, tuple[str, float]]:
@@ -361,25 +415,30 @@ class ANPREngine:
             crop = crop_plate(frame, xyxy / scale)
             if crop is None:
                 continue
-            score = _sharpness(crop)
+            sharp = _laplacian_var(crop)
+            score = sharp * crop.shape[0] * crop.shape[1]
             if tid not in self.best_crop or score > self.best_crop[tid][0]:
                 self.best_crop[tid] = (score, crop)
             due = frame_idx - self.last_ocr.get(tid, -10**9) >= self.ocr_every
-            if due and self.voter.count(tid) < self.max_votes:
-                self.last_ocr[tid] = frame_idx
-                t0 = time.perf_counter()
-                plate, conf = self.ocr.read_plate(crop)
-                self.ocr_time += time.perf_counter() - t0
-                self.ocr_calls += 1
-                if plate:
-                    self.voter.add(tid, plate, conf)
-                    self._try_lock(tid)
+            if not due or self.voter.count(tid) >= self.max_votes:
+                continue
+            if crop.shape[1] < self.min_width or sharp < self.min_sharpness:
+                self.gated += 1  # not marked as attempted, so the next frame is checked again
+                continue
+            self.last_ocr[tid] = frame_idx
+            t0 = time.perf_counter()
+            plate, conf = self.ocr.read_plate(crop)
+            self.ocr_time += time.perf_counter() - t0
+            self.ocr_calls += 1
+            if plate:
+                self.voter.add(tid, plate, conf)
+                self._try_lock(tid)
         out = {}
         for tid in map(int, detections.tracker_id):
             if tid in self.locked:
                 out[tid] = self.locked[tid]
             else:
-                b = self.voter.best(tid)
+                b = self.voter.best(tid, self.min_conf)
                 if b:
                     out[tid] = (b[0], b[1])
         return out
@@ -389,17 +448,17 @@ class ANPREngine:
         self.logger.upsert(tid, text, conf, crop)
 
     def _try_lock(self, tid: int) -> None:
-        best = self.voter.best(tid)
+        best = self.voter.best(tid, self.min_conf)
         if self.lock_votes and best and best[3] >= self.lock_votes:  # lock_votes=0 disables locking
             self.locked[tid] = (best[0], best[1])
             self._log(tid, best[0], best[1])
 
     def finalize(self) -> int:
-        """Log unlocked tracks that have at least `min_votes` reads; return unique plates logged."""
+        """Log unlocked tracks with at least `min_votes` confident reads; return unique plates logged."""
         for tid in list(self.voter.votes):
             if tid in self.locked:
                 continue
-            best = self.voter.best(tid)
+            best = self.voter.best(tid, self.min_conf)
             if best and best[2] >= self.min_votes:
                 self._log(tid, best[0], best[1])
         n = self.logger.unique_plates

@@ -1,12 +1,20 @@
 """License-plate detection (ONNX Runtime, CPU) and multi-frame tracking (ByteTrack)."""
 from __future__ import annotations
 
+import os
+
 import numpy as np
+import onnxruntime as ort
 import supervision as sv
 from open_image_models import create_detector
 
 DEFAULT_MODEL = "yolo-v9-t-384-license-plate-end2end"
 MIN_CONF = 0.1  # floor passed to the model; the per-run threshold is applied in PlateTracker
+
+# Thread caps for every ONNX Runtime session (detector here, RapidOCR in anpr.py). Detection and OCR run one
+# after the other, so 2 intra-op threads each is enough and avoids oversubscription on 2-vCPU containers.
+INTRA_OP_THREADS = max(1, min(2, os.cpu_count() or 1))
+INTER_OP_THREADS = 1
 
 
 def load_detector(model: str = DEFAULT_MODEL):
@@ -15,7 +23,10 @@ def load_detector(model: str = DEFAULT_MODEL):
     The returned object is stateless, so it can be cached and shared between runs
     (the Streamlit app wraps this in st.cache_resource).
     """
-    return create_detector(model, conf_thresh=MIN_CONF, providers=["CPUExecutionProvider"])
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = INTRA_OP_THREADS
+    opts.inter_op_num_threads = INTER_OP_THREADS
+    return create_detector(model, conf_thresh=MIN_CONF, providers=["CPUExecutionProvider"], sess_options=opts)
 
 
 class PlateTracker:
