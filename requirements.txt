@@ -1,0 +1,6 @@
+opencv-python-headless
+open-image-models[onnx]
+rapidocr-onnxruntime
+supervision>=0.21,<0.28
+streamlit
+numpy

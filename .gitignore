@@ -1,0 +1,6 @@
+venv/
+__pycache__/
+data/*
+!data/sample_traffic.mp4
+*.db
+.env
